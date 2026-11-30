@@ -315,7 +315,8 @@
   //  1. 前段ゲイン  : 素材のラウドネスを測り、常に -20 LUFS までいったん揃える
   //  2. コンプ二段  : -38.5dB / 4:1 を速い設定と遅い設定で重ねる
   //  3. ラウドネス  : -14 LUFS（YouTube 標準）へ
-  //  4. リミッター  : -5 dB を絶対に超えさせない
+  //  4. 合間を下げる: 声のない所だけを最大 10 dB 下げる（「ノイズを減らす」がオンのとき）
+  //  5. リミッター  : -5 dB を絶対に超えさせない
   //  ゲートは使わない（小さい声が消えるため）
   // =========================================================================
 
@@ -327,6 +328,9 @@
   const LIMITER_CEILING = 0.5623;   // -5 dBFS
   const COMP_THRESHOLD = 0.0119;    // -38.5 dBFS
   const SAMPLE_RATE = "48000";
+  // 声のない所（話の合間）だけを最大 10 dB 下げる。「ノイズを減らす」がオンのときに使う。
+  // 音量をそろえ終わった後に置くので、しきい値（-21 dBFS）を固定で決められる。
+  const GAP_EXPANDER = "agate=threshold=0.0891:ratio=2:range=0.3162:attack=5:release=80:knee=2.828:detection=rms";
 
   // --- 対応形式（アプリ版の FORMATS と同じ）--------------------------------
 
@@ -603,7 +607,7 @@
         // ブラウザ版の ffmpeg（5.1）は、ここでチャンネル構成（モノラル／ステレオ）を
         // 決めておかないと書き出しの直前で止まる。リミッターより前なので、
         // 上限 -5dB は必ず最後に効く。
-        `aformat=channel_layouts=mono|stereo,aresample=${SAMPLE_RATE},` +
+        `aformat=channel_layouts=mono|stereo,${denoise ? GAP_EXPANDER + "," : ""}aresample=${SAMPLE_RATE},` +
         `alimiter=limit=${LIMITER_CEILING}:attack=1:release=50:level=disabled`;
 
       const args = ["-hide_banner", "-nostats", "-y", "-i", IN];
