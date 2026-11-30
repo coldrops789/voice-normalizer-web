@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>音量ノーマライザー</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cg fill='%237fb8a4'%3E%3Crect x='1' y='5' width='2' height='6' rx='1'/%3E%3Crect x='5' y='4' width='2' height='8' rx='1'/%3E%3Crect x='9' y='4' width='2' height='8' rx='1'/%3E%3Crect x='13' y='5' width='2' height='6' rx='1'/%3E%3C/g%3E%3C/svg%3E" />
+<style>
+  :root {
+    --bg:      #1e2227;
+    --surface: #262b31;
+    --line:    #363d45;
+    --text:    #e8e6e3;
+    --muted:   #8a9199;
+    --accent:  #7fb8a4;
+    --accent-dim: #4a6d61;
+    --danger:  #d98b7f;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html { background: var(--bg); }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.7;
+    min-height: 100vh;
+    max-width: 560px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    padding: 22px;
+    gap: 16px;
+  }
+
+  h1 {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.18em;
+    color: var(--muted);
+  }
+
+  /* --- 落とす場所 ------------------------------------------------------ */
+
+  .drop {
+    flex: 1;
+    min-height: 260px;
+    border: 1px dashed var(--line);
+    border-radius: 10px;
+    background: var(--surface);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    padding: 20px;
+    text-align: center;
+    transition: border-color .15s, background .15s;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .drop.over {
+    border-color: var(--accent);
+    border-style: solid;
+    background: #2b3138;
+  }
+  .drop.has-file { border-style: solid; }
+
+  /* 署名要素：ばらついた波形が、処理後に揃う */
+  .wave {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    height: 42px;
+  }
+  .wave i {
+    display: block;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent-dim);
+    height: var(--h);
+    transition: height .5s cubic-bezier(.2,.8,.2,1), background .5s;
+  }
+  .wave.level i { background: var(--accent); }
+  .wave.busy i { animation: pulse 1.1s ease-in-out infinite; }
+  .wave.busy i:nth-child(2n) { animation-delay: .12s; }
+  .wave.busy i:nth-child(3n) { animation-delay: .24s; }
+  @keyframes pulse {
+    0%, 100% { transform: scaleY(.55); }
+    50%      { transform: scaleY(1); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .wave i, .wave.busy i { transition: none; animation: none; }
+  }
+
+  .drop p { color: var(--muted); }
+  .drop .kinds { font-size: 12px; opacity: .75; margin-top: 2px; }
+
+  .filename {
+    font-size: 14px;
+    color: var(--text);
+    word-break: break-all;
+    max-width: 100%;
+  }
+
+  /* --- 部品 ------------------------------------------------------------ */
+
+  button {
+    font-family: inherit;
+    font-size: 14px;
+    color: var(--text);
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 18px;
+    cursor: pointer;
+    transition: border-color .15s, color .15s;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:disabled { opacity: .4; cursor: default; }
+
+  .primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #16211d;
+    font-weight: 600;
+    width: 100%;
+    padding: 12px;
+  }
+  .primary:hover:not(:disabled) { background: #93c8b5; border-color: #93c8b5; color: #16211d; }
+
+  .option {
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    padding: 14px 2px;
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    cursor: pointer;
+  }
+  .option input { margin-top: 5px; accent-color: var(--accent); width: 16px; height: 16px; }
+  .option .label { font-weight: 600; }
+  .option .hint { color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+
+  /* --- 進捗と結果 ------------------------------------------------------ */
+
+  .bar {
+    height: 3px;
+    background: var(--line);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .bar span {
+    display: block;
+    height: 100%;
+    width: 0;
+    background: var(--accent);
+    transition: width .3s;
+  }
+
+  .status { font-size: 13px; color: var(--muted); min-height: 1.7em; word-break: break-all; }
+  .status.error { color: var(--danger); }
+  .status.done  { color: var(--accent); }
+
+  .note { font-size: 12px; color: var(--muted); opacity: .8; line-height: 1.6; }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+  <h1>音量ノーマライザー</h1>
+
+  <div class="drop" id="drop">
+    <div class="wave" id="wave"></div>
+    <div id="empty">
+      <p>ここに動画か音声をドラッグ</p>
+      <p class="kinds">mp4・mov・mp3・m4a・wav など</p>
+    </div>
+    <p class="filename hidden" id="filename"></p>
+    <button id="pick">ファイルを選ぶ</button>
+    <input type="file" id="file" class="hidden" />
+  </div>
+
+  <label class="option">
+    <input type="checkbox" id="denoise" checked />
+    <span>
+      <span class="label">ノイズを減らす</span><br />
+      <span class="hint">エアコン音などを消します。声が不自然になるときは、チェックを外してもう一度お試しください。</span>
+    </span>
+  </label>
+
+  <div class="bar"><span id="fill"></span></div>
+  <p class="status" id="status">ファイルを選ぶと、音量をそろえたものを作ります。</p>
+  <p class="note hidden" id="busynote">変換が終わるまで、このページを閉じないでください。</p>
+
+  <button class="primary" id="run" disabled>変換する</button>
+  <button id="save" class="hidden">もう一度保存する</button>
+
+  <p class="note">ファイルはこのパソコンの中だけで処理します。インターネットには送りません。<br />
+  できあがったファイルは、ふだんは「ダウンロード」フォルダに入ります。</p>
+
+<script type="module">
+  // =========================================================================
+  // ffmpeg.wasm を動かす小さな仲介役
+  //
+  // @ffmpeg/ffmpeg 0.12.15（MIT, Copyright (c) 2019 Jerome Wu）の classes.js と
+  // worker.js から、このページで使う部分だけを取り出したもの。
+  // 作業用のスレッド（Worker）もこの中の文字から作るので、ページは index.html 1 つで完結する。
+  // =========================================================================
+
+  const WORKER_SOURCE = `
+    let ffmpeg;
+    const load = async ({ coreURL, wasmURL }) => {
+      self.createFFmpegCore = (await import(coreURL)).default;
+      ffmpeg = await self.createFFmpegCore({
+        // 本家と同じ方法で wasm の場所を渡す
+        mainScriptUrlOrBlob: coreURL + "#" + btoa(JSON.stringify({ wasmURL, workerURL: "" })),
+      });
+      ffmpeg.setLogger((data) => self.postMessage({ type: "LOG", data }));
+      return true;
+    };
+    self.onmessage = async ({ data: { id, type, data } }) => {
+      const trans = [];
+      let res;
+      try {
+        if (type !== "LOAD" && !ffmpeg) throw new Error("ffmpeg is not loaded");
+        switch (type) {
+          case "LOAD": res = await load(data); break;
+          case "EXEC":
+            ffmpeg.setTimeout(-1);
+            ffmpeg.exec(...data.args);
+            res = ffmpeg.ret;
+            ffmpeg.reset();
+            break;
+          case "WRITE_FILE": ffmpeg.FS.writeFile(data.path, data.data); res = true; break;
+          case "READ_FILE": res = ffmpeg.FS.readFile(data.path); trans.push(res.buffer); break;
+          case "CREATE_DIR": ffmpeg.FS.mkdir(data.path); res = true; break;
+          case "MOUNT":
+            ffmpeg.FS.mount(ffmpeg.FS.filesystems[data.fsType], data.options, data.mountPoint);
+            res = true;
+            break;
+          default: throw new Error("unknown message type");
+        }
+      } catch (e) {
+        self.postMessage({ id, type: "ERROR", data: String(e && e.message || e) });
+        return;
+      }
+      self.postMessage({ id, type, data: res }, trans);
+    };
+  `;
+
+  class FFmpeg {
+    #worker = null;
+    #nextId = 0;
+    #pending = new Map();
+    #logListeners = [];
+
+    on(event, cb) {
+      if (event === "log") this.#logListeners.push(cb);
+    }
+
+    #send(type, data, trans = []) {
+      return new Promise((resolve, reject) => {
+        const id = this.#nextId++;
+        this.#pending.set(id, { resolve, reject });
+        this.#worker.postMessage({ id, type, data }, trans);
+      });
+    }
+
+    #failAll(message) {
+      for (const { reject } of this.#pending.values()) reject(new Error(message));
+      this.#pending.clear();
+    }
+
+    load({ coreURL, wasmURL }) {
+      const url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: "text/javascript" }));
+      this.#worker = new Worker(url, { type: "module" });
+      this.#worker.onmessage = ({ data: { id, type, data } }) => {
+        if (type === "LOG") {
+          for (const cb of this.#logListeners) cb(data);
+          return;
+        }
+        const p = this.#pending.get(id);
+        if (!p) return;
+        this.#pending.delete(id);
+        if (type === "ERROR") p.reject(new Error(data));
+        else p.resolve(data);
+      };
+      // 作業用スレッドごと止まった（メモリ不足など）
+      this.#worker.onerror = (e) => this.#failAll(e.message || "worker error");
+      return this.#send("LOAD", { coreURL, wasmURL });
+    }
+
+    exec(args) { return this.#send("EXEC", { args }); }
+    writeFile(path, data) { return this.#send("WRITE_FILE", { path, data }, [data.buffer]); }
+    readFile(path) { return this.#send("READ_FILE", { path }); }
+    createDir(path) { return this.#send("CREATE_DIR", { path }); }
+    mount(fsType, options, mountPoint) { return this.#send("MOUNT", { fsType, options, mountPoint }); }
+
+    terminate() {
+      if (this.#worker) this.#worker.terminate();
+      this.#worker = null;
+      this.#failAll("terminated");
+    }
+  }
+
+  // =========================================================================
+  // 音の設計値（アプリ版 src-tauri/src/pipeline.rs と同じ値・同じ順番）
+  //
+  //  1. 前段ゲイン  : 素材のラウドネスを測り、常に -20 LUFS までいったん揃える
+  //  2. コンプ二段  : -38.5dB / 4:1 を速い設定と遅い設定で重ねる
+  //  3. ラウドネス  : -14 LUFS（YouTube 標準）へ
+  //  4. リミッター  : -5 dB を絶対に超えさせない
+  //  ゲートは使わない（小さい声が消えるため）
+  // =========================================================================
+
+  const TARGET_I = "-14";
+  const TARGET_TP = "-5";
+  const TARGET_LRA = "7";
+  const STAGING_LUFS = -20.0;
+  const MAX_PRE_GAIN_DB = 40.0;
+  const LIMITER_CEILING = 0.5623;   // -5 dBFS
+  const COMP_THRESHOLD = 0.0119;    // -38.5 dBFS
+  const SAMPLE_RATE = "48000";
+
+  // --- 対応形式（アプリ版の FORMATS と同じ）--------------------------------
+
+  const AAC     = ["-c:a", "aac", "-b:a", "256k"];
+  const AAC_MP4 = ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"];
+  const MP3     = ["-c:a", "libmp3lame", "-b:a", "256k"];
+  const MP3_FILE = ["-c:a", "libmp3lame", "-b:a", "256k", "-id3v2_version", "3"];
+  const WMA     = ["-c:a", "wmav2", "-b:a", "192k"];
+  // ブラウザ版の ffmpeg では libopus が落ちるため、ffmpeg 内蔵の Opus エンコーダを使う
+  const OPUS    = ["-c:a", "opus", "-strict", "-2", "-b:a", "160k"];
+  const VORBIS  = ["-c:a", "libvorbis", "-q:a", "6"];
+  const FLAC    = ["-c:a", "flac"];
+  const WAV     = ["-c:a", "pcm_s24le", "-rf64", "auto"];
+  const AIFF    = ["-c:a", "pcm_s24be"];
+
+  const FORMATS = {
+    // 動画（映像は再エンコードせずそのまま通す）
+    mp4: ["video", AAC_MP4], mov: ["video", AAC_MP4], m4v: ["video", AAC_MP4],
+    mkv: ["video", AAC], avi: ["video", MP3], wmv: ["video", WMA],
+    mts: ["video", AAC], m2ts: ["video", AAC], webm: ["video", OPUS],
+    // 音声
+    mp3: ["audio", MP3_FILE], m4a: ["audio", AAC_MP4], wav: ["audio", WAV],
+    aac: ["audio", AAC], flac: ["audio", FLAC], ogg: ["audio", VORBIS],
+    opus: ["audio", OPUS], wma: ["audio", WMA], aiff: ["audio", AIFF], aif: ["audio", AIFF],
+  };
+
+  const UNSUPPORTED =
+    "この形式には対応していません。mp4・mov などの動画か、mp3・m4a・wav などの音声を選んでください。";
+
+  // =========================================================================
+  // 変換エンジン（ffmpeg.wasm）
+  //
+  // 本体（約 30MB）は、同じ場所の core/ にあればそれを、無ければ jsDelivr から読む。
+  // どちらから来ても、中身が決まったもの（指紋が一致するもの）以外は使わない。
+  // 2 回目からはブラウザに残っているので速い。
+  // =========================================================================
+
+  const CORE_VERSION = "0.12.10";
+  const CORE_SOURCES = [
+    "./core/",
+    `https://cdn.jsdelivr.net/npm/@ffmpeg/core@${CORE_VERSION}/dist/esm/`,
+  ];
+  const CORE_JS = {
+    name: "ffmpeg-core.js", type: "text/javascript", size: 111804,
+    sha256: "67a48f11645f85439f3fde4f2119042c16b374b910206b7a7a24f342e28dcae3",
+  };
+  const CORE_WASM = {
+    name: "ffmpeg-core.wasm", type: "application/wasm", size: 32232419,
+    sha256: "9f57947a5bd530d8f00c5b3f2cb2a3492faa7e5d823315342d6a8656d0a6b7b7",
+  };
+
+  // ノイズ除去のモデル。richardpl/arnndn-models の std.rnnn（アプリ版に同梱しているものと同一）
+  const RNNN_SOURCES = [
+    "./",
+    "https://cdn.jsdelivr.net/gh/richardpl/arnndn-models@c670d8220c9db2667f0879541f9dd80bc5abfbdc/",
+  ];
+  const RNNN = {
+    name: "std.rnnn", type: "application/octet-stream", size: 302903,
+    sha256: "6b8943dc4a9b6b24425873992a44f29c0577503276456af46a8854774faeb294",
+  };
+
+  async function sha256hex(buf) {
+    const d = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+    return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  /** 取ってきて指紋を確かめ、ブラウザ内の URL にして返す。合わなければ null。 */
+  async function fetchVerified(base, spec, onProgress) {
+    let res;
+    try {
+      res = await fetch(new URL(spec.name, new URL(base, location.href)), { cache: "force-cache" });
+    } catch {
+      return null;
+    }
+    if (!res.ok || !res.body) return null;
+
+    const reader = res.body.getReader();
+    const chunks = [];
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      got += value.length;
+      // 想定より大きいもの（別のページが返ってきた等）は早めに打ち切る
+      if (got > spec.size * 1.1) { reader.cancel(); return null; }
+      if (onProgress) onProgress(Math.min(got / spec.size, 1));
+    }
+    const blob = new Blob(chunks, { type: spec.type });
+    if ((await sha256hex(await blob.arrayBuffer())) !== spec.sha256) return null;
+    return URL.createObjectURL(blob);
+  }
+
+  let core = null;          // { coreURL, wasmURL, rnnn } を返す Promise（読み込みは 1 回だけ）
+  let collector = null;
+  let loadProgress = null;  // 読み込みの進み具合を受け取る先（変換を始めたときに設定）
+
+  function getCore() {
+    if (!core) {
+      core = loadCore((r) => { if (loadProgress) loadProgress(r); })
+        .catch((e) => { core = null; throw e; });
+    }
+    return core;
+  }
+
+  async function loadCore(onProgress) {
+    let coreURL = null, wasmURL = null;
+    for (const base of CORE_SOURCES) {
+      coreURL = await fetchVerified(base, CORE_JS);
+      if (!coreURL) continue;
+      wasmURL = await fetchVerified(base, CORE_WASM, onProgress);
+      if (wasmURL) break;
+      coreURL = null;
+    }
+    if (!coreURL || !wasmURL) {
+      throw new Error("変換の準備ができませんでした。インターネットにつながっているか確かめて、ページを開き直してください。");
+    }
+
+    // ノイズ除去のモデル（アプリ版と同じ std.rnnn）。
+    // 取れなかったときは、アプリ版と同じく afftdn に切り替えて続ける。
+    let rnnn = null;
+    for (const base of RNNN_SOURCES) {
+      const url = await fetchVerified(base, RNNN);
+      if (url) {
+        rnnn = new Uint8Array(await (await fetch(url)).arrayBuffer());
+        URL.revokeObjectURL(url);
+        break;
+      }
+    }
+
+    return { coreURL, wasmURL, rnnn };
+  }
+
+  /**
+   * 変換 1 回ぶんの ffmpeg を起動する。
+   * ffmpeg.wasm は一度失敗すると中が壊れたままになることがあるので、
+   * 変換のたびに新しく起動し、終わったら片付ける（メモリもここで返る）。
+   */
+  async function startFFmpeg() {
+    const { coreURL, wasmURL, rnnn } = await getCore();
+    const ff = new FFmpeg();
+    ff.on("log", ({ message }) => { if (collector) collector(message); });
+    await ff.load({ coreURL, wasmURL });
+    // 渡したデータは向こうへ移されて手元から消えるので、毎回写しを渡す
+    if (rnnn) await ff.writeFile("/std.rnnn", new Uint8Array(rnnn));
+    return { ff, rnnn: !!rnnn };
+  }
+
+  /** ffmpeg を 1 回動かし、出た文字をまとめて返す。onLine には 1 行ずつ渡す。 */
+  async function runFF(ff, args, onLine) {
+    const lines = [];
+    collector = (m) => { lines.push(m); if (onLine) onLine(m); };
+    try {
+      const code = await ff.exec(args);
+      return { code, text: lines.join("\n") };
+    } finally {
+      collector = null;
+    }
+  }
+
+  // =========================================================================
+  // 変換処理（アプリ版 pipeline.rs の run と同じ 3 パス）
+  // =========================================================================
+
+  function denoiseFilter(rnnn) {
+    return rnnn ? "arnndn=m=/std.rnnn" : "afftdn=nr=12:nf=-30:tn=1";
+  }
+
+  function preFilters(rnnn, denoise, preGainDb) {
+    const f = [];
+    f.push("highpass=f=80");
+    if (denoise) f.push(denoiseFilter(rnnn));
+    f.push(`volume=${preGainDb.toFixed(2)}dB`);
+    f.push("equalizer=f=3000:width_type=o:width=1.5:g=3");
+    f.push(`acompressor=threshold=${COMP_THRESHOLD}:ratio=4:attack=0.7:release=700:knee=6:makeup=6:detection=rms:link=average`);
+    f.push(`acompressor=threshold=${COMP_THRESHOLD}:ratio=4:attack=5:release=400:knee=6:makeup=1:detection=rms:link=average`);
+    return f.join(",");
+  }
+
+  function loudnormProbe() {
+    return `loudnorm=I=${TARGET_I}:TP=${TARGET_TP}:LRA=${TARGET_LRA}:print_format=json`;
+  }
+
+  function parseLoudnorm(text) {
+    const noAudio = "このファイルには音声が入っていないようです。";
+    const start = text.lastIndexOf("{");
+    if (start < 0) throw new Error(noAudio);
+    const end = text.indexOf("}", start);
+    if (end < 0) throw new Error(noAudio);
+    try {
+      return JSON.parse(text.slice(start, end + 1));
+    } catch {
+      throw new Error("音声の測定結果を読み取れませんでした。");
+    }
+  }
+
+  function finite(json, key) {
+    const v = parseFloat(json[key]);
+    if (!Number.isFinite(v)) {
+      throw new Error("音が小さすぎるか、無音のようです。別のファイルでお試しください。");
+    }
+    return v;
+  }
+
+  function parseDuration(line) {
+    const m = line.match(/^\s*Duration:\s*(\d+):(\d+):([\d.]+)/);
+    if (!m) return null;
+    const s = (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]);
+    return s > 0 ? s : null;
+  }
+
+  /** 1 つのファイルを変換し、{ name, blob } を返す。 */
+  async function convert(file, denoise, progress) {
+    const dot = file.name.lastIndexOf(".");
+    const ext = dot > 0 ? file.name.slice(dot + 1) : "";
+    const stem = dot > 0 ? file.name.slice(0, dot) : file.name;
+    const fmt = FORMATS[ext.toLowerCase()];
+    if (!fmt) throw new Error(UNSUPPORTED);
+    const [kind, audioArgs] = fmt;
+
+    progress(2, "準備しています");
+    loadProgress = (r) => progress(2 + Math.round(r * 3), "はじめての準備をしています（約30MB・初回のみ）");
+    let ff, rnnn;
+    try {
+      ({ ff, rnnn } = await startFFmpeg());
+    } finally {
+      loadProgress = null;
+    }
+
+    // 元のファイルはメモリに読み込まず、必要なところだけ少しずつ読む
+    const e = ext.toLowerCase();
+    const IN = `/in/input.${e}`;
+    const OUT = `/output.${e}`;
+    const input = new File([file], `input.${e}`);
+
+    let duration = null;
+    const watch = (from, to, phase) => (line) => {
+      if (!duration) duration = parseDuration(line) || duration;
+      const m = line.match(/^out_time_us=(\d+)/);
+      if (m && duration) {
+        const r = Math.min(Math.max(Number(m[1]) / 1e6 / duration, 0), 1);
+        progress(Math.min(from + Math.floor(r * (to - from)), 99), phase);
+      }
+    };
+    const probe = (af, from, to) => runFF(ff, [
+      "-hide_banner", "-nostats", "-progress", "pipe:1", "-i", IN,
+      "-map", "0:a:0", "-af", af, "-f", "null", "-",
+    ], watch(from, to, "音量を調べています"));
+
+    try {
+      await ff.createDir("/in");
+      await ff.mount("WORKERFS", { files: [input] }, "/in");
+
+      // 1パス目：手つかずの音量を測り、前段ゲインを決める
+      progress(5, "音量を調べています");
+      const raw = await probe(loudnormProbe(), 5, 20);
+      const rawI = finite(parseLoudnorm(raw.text), "input_i");
+      const preGain = Math.min(Math.max(STAGING_LUFS - rawI, 0), MAX_PRE_GAIN_DB);
+
+      // 2パス目：コンプまで通した状態を測る
+      progress(22, "音量を調べています");
+      const chain = await probe(`${preFilters(rnnn, denoise, preGain)},${loudnormProbe()}`, 22, 45);
+      const j = parseLoudnorm(chain.text);
+      const m = {
+        i: finite(j, "input_i"), tp: finite(j, "input_tp"), lra: finite(j, "input_lra"),
+        thresh: finite(j, "input_thresh"), offset: finite(j, "target_offset"),
+      };
+
+      // 3パス目：書き出し
+      progress(45, "音量を調整しています");
+      const af = `${preFilters(rnnn, denoise, preGain)},loudnorm=I=${TARGET_I}:TP=${TARGET_TP}:LRA=${TARGET_LRA}` +
+        `:measured_I=${m.i}:measured_TP=${m.tp}:measured_LRA=${m.lra}:measured_thresh=${m.thresh}` +
+        `:offset=${m.offset}:linear=true,` +
+        // ブラウザ版の ffmpeg（5.1）は、ここでチャンネル構成（モノラル／ステレオ）を
+        // 決めておかないと書き出しの直前で止まる。リミッターより前なので、
+        // 上限 -5dB は必ず最後に効く。
+        `aformat=channel_layouts=mono|stereo,aresample=${SAMPLE_RATE},` +
+        `alimiter=limit=${LIMITER_CEILING}:attack=1:release=50:level=disabled`;
+
+      const args = ["-hide_banner", "-nostats", "-y", "-i", IN];
+      if (kind === "video") args.push("-map", "0:v?", "-c:v", "copy");
+      else args.push("-vn");
+      args.push("-map", "0:a:0", "-af", af, ...audioArgs, "-ar", SAMPLE_RATE, "-progress", "pipe:1", OUT);
+
+      const r = await runFF(ff, args, watch(45, 97, "音量を調整しています"));
+      if (r.code !== 0) {
+        console.warn(r.text.split("\n").slice(-8).join("\n"));
+        throw new Error("変換に失敗しました。別のファイルでお試しください。");
+      }
+
+      progress(98, "保存しています");
+      const data = await ff.readFile(OUT);
+      return { name: `${stem}_normalized.${ext}`, blob: new Blob([data], { type: "application/octet-stream" }) };
+    } finally {
+      ff.terminate();
+    }
+  }
+
+  // =========================================================================
+  // 画面
+  // =========================================================================
+
+  const el = {
+    drop: document.getElementById("drop"),
+    wave: document.getElementById("wave"),
+    empty: document.getElementById("empty"),
+    filename: document.getElementById("filename"),
+    pick: document.getElementById("pick"),
+    file: document.getElementById("file"),
+    denoise: document.getElementById("denoise"),
+    fill: document.getElementById("fill"),
+    status: document.getElementById("status"),
+    busynote: document.getElementById("busynote"),
+    run: document.getElementById("run"),
+    save: document.getElementById("save"),
+  };
+
+  el.file.accept = Object.keys(FORMATS).map((x) => "." + x).join(",");
+
+  let inputFile = null;
+  let result = null;   // { name, url }
+  let busy = false;
+
+  // --- 波形（署名要素）-----------------------------------------------------
+  // ばらついた高さ = 変換前。揃った高さ = 変換後。
+
+  const BARS = 28;
+  const uneven = [];
+  for (let i = 0; i < BARS; i++) {
+    const quiet = i % 7 === 3 || i % 11 === 5;
+    uneven.push(quiet ? 4 + Math.random() * 4 : 8 + Math.random() * 34);
+  }
+  uneven.forEach((h) => {
+    const bar = document.createElement("i");
+    bar.style.setProperty("--h", h + "px");
+    el.wave.appendChild(bar);
+  });
+  const bars = [...el.wave.children];
+
+  function waveUneven() {
+    el.wave.classList.remove("level", "busy");
+    bars.forEach((b, i) => b.style.setProperty("--h", uneven[i] + "px"));
+  }
+  function waveBusy() {
+    el.wave.classList.remove("level");
+    el.wave.classList.add("busy");
+  }
+  function waveLevel() {
+    el.wave.classList.remove("busy");
+    el.wave.classList.add("level");
+    bars.forEach((b, i) => b.style.setProperty("--h", 26 + Math.sin(i * 1.3) * 3 + "px"));
+  }
+
+  // --- 状態表示 -----------------------------------------------------------
+
+  function say(text, kind) {
+    el.status.textContent = text;
+    el.status.className = "status" + (kind ? " " + kind : "");
+  }
+
+  function sizeText(bytes) {
+    return bytes >= 1024 ** 3 ? (bytes / 1024 ** 3).toFixed(1) + "GB" : Math.round(bytes / 1024 ** 2) + "MB";
+  }
+
+  function clearResult() {
+    if (result) URL.revokeObjectURL(result.url);
+    result = null;
+    el.save.classList.add("hidden");
+  }
+
+  function setFile(file) {
+    const dot = file.name.lastIndexOf(".");
+    const ext = dot > 0 ? file.name.slice(dot + 1).toLowerCase() : "";
+    if (!FORMATS[ext]) {
+      say(UNSUPPORTED, "error");
+      return;
+    }
+    inputFile = file;
+    clearResult();
+    el.filename.textContent = file.name;
+    el.filename.classList.remove("hidden");
+    el.empty.classList.add("hidden");
+    el.drop.classList.add("has-file");
+    el.run.disabled = false;
+    el.fill.style.width = "0";
+    waveUneven();
+    if (file.size > 2 * 1024 ** 3) {
+      say(`大きいファイルです（${sizeText(file.size)}）。パソコンによっては途中で止まることがあります。`);
+    } else {
+      say("準備ができました。");
+    }
+    // 変換エンジンを先に読み込んでおく（初回だけ約30MB）
+    getCore().catch(() => {});
+  }
+
+  function save() {
+    if (!result) return;
+    const a = document.createElement("a");
+    a.href = result.url;
+    a.download = result.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  // --- 入力 ---------------------------------------------------------------
+
+  el.pick.addEventListener("click", () => { if (!busy) el.file.click(); });
+  el.file.addEventListener("change", () => {
+    const f = el.file.files[0];
+    el.file.value = "";
+    if (f && !busy) setFile(f);
+  });
+
+  // 枠の外に落としたときに、ブラウザがファイルを開いてしまわないようにする
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => e.preventDefault());
+
+  let depth = 0;
+  el.drop.addEventListener("dragenter", (e) => {
+    e.preventDefault();
+    depth++;
+    if (!busy) el.drop.classList.add("over");
+  });
+  el.drop.addEventListener("dragleave", () => {
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) el.drop.classList.remove("over");
+  });
+  el.drop.addEventListener("drop", (e) => {
+    e.preventDefault();
+    depth = 0;
+    el.drop.classList.remove("over");
+    if (busy) return;
+    const files = [...(e.dataTransfer?.files || [])];
+    if (files.length === 0) return;
+    if (files.length > 1) {
+      say("ファイルは 1 つずつ変換します。1 つだけ選んでください。", "error");
+      return;
+    }
+    setFile(files[0]);
+  });
+
+  // --- 変換 ---------------------------------------------------------------
+
+  window.addEventListener("beforeunload", (e) => {
+    if (busy) { e.preventDefault(); e.returnValue = ""; }
+  });
+
+  el.run.addEventListener("click", async () => {
+    if (!inputFile || busy) return;
+
+    busy = true;
+    el.run.disabled = true;
+    el.pick.disabled = true;
+    el.denoise.disabled = true;
+    el.busynote.classList.remove("hidden");
+    clearResult();
+    el.fill.style.width = "2%";
+    waveBusy();
+    say("音量を調べています…");
+
+    try {
+      const out = await convert(inputFile, el.denoise.checked, (percent, phase) => {
+        el.fill.style.width = percent + "%";
+        say(`${phase}…（${percent}%）`);
+      });
+      result = { name: out.name, url: URL.createObjectURL(out.blob) };
+      el.fill.style.width = "100%";
+      waveLevel();
+      save();
+      say("完了しました：" + out.name, "done");
+      el.save.classList.remove("hidden");
+    } catch (err) {
+      console.error(err);
+      el.fill.style.width = "0";
+      waveUneven();
+      let msg = err && err.message ? err.message : String(err);
+      // 変換エンジン自体が止まった（メモリ不足など）ときの、こちらで用意していない文言
+      if (!/^(この|音|変換に|変換の)/.test(msg)) {
+        msg = "変換に失敗しました。ファイルが大きすぎるか、壊れている可能性があります。";
+      }
+      say(msg, "error");
+    } finally {
+      busy = false;
+      el.run.disabled = false;
+      el.pick.disabled = false;
+      el.denoise.disabled = false;
+      el.busynote.classList.add("hidden");
+    }
+  });
+
+  el.save.addEventListener("click", save);
+
+  // テスト用の入口（画面からは使わない）
+  window.__vn = { convert };
+</script>
+</body>
+</html>
