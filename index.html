@@ -771,12 +771,26 @@
 
   // --- 変換 ---------------------------------------------------------------
 
+  // 使われた回数を数える（動画か音声か・成功か失敗か だけを送る）
+  const COUNTER_URL = "https://voice-normalizer-counter.coldrops789.workers.dev/hit";
+  function countUse(kind, ok) {
+    try {
+      fetch(COUNTER_URL, {
+        method: "POST",
+        body: JSON.stringify({ kind, ok }),
+        headers: { "Content-Type": "text/plain" },
+        keepalive: true,
+      }).catch(() => {});
+    } catch { /* 数えられなくても変換には影響させない */ }
+  }
+
   window.addEventListener("beforeunload", (e) => {
     if (busy) { e.preventDefault(); e.returnValue = ""; }
   });
 
   el.run.addEventListener("click", async () => {
     if (!inputFile || busy) return;
+    const kind = FORMATS[inputFile.name.split(".").pop().toLowerCase()]?.[0];
 
     busy = true;
     el.run.disabled = true;
@@ -797,10 +811,12 @@
       el.fill.style.width = "100%";
       waveLevel();
       save();
+      countUse(kind, true);
       say("完了しました：" + out.name, "done");
       el.save.classList.remove("hidden");
     } catch (err) {
       console.error(err);
+      countUse(kind, false);
       el.fill.style.width = "0";
       waveUneven();
       let msg = err && err.message ? err.message : String(err);
