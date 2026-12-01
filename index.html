@@ -337,6 +337,8 @@
   // 声の見張り（アプリ版 voice_guard と同じ）。arnndn が消した分のうち、声らしい所だけ戻す。
   // 声らしい = 150〜700 Hz が 2 kHz より上より十分強く（ザーは平らなので差が出ない）、かつ一定以上の大きさ。
   const RNNOISE_DELAY_SAMPLES = 480;   // arnndn の出力は 480 サンプル（10ms）遅れる
+  const MP3_FRAME = 1152;              // mp3 の 1 フレームのサンプル数（48kHz）
+  const MP3_DELAY = 1105;              // エンコーダ（LAME）が先頭に足す無音のサンプル数
   const VOICE_RATIO_THRESHOLD = 0.03162;
   const VOICE_LEVEL_THRESHOLD = 0.003162;
   const VOICE_KEY_CEILING = 0.00631;
@@ -557,6 +559,31 @@
     return Math.round((samples * 48000) / rate);
   }
 
+  // 読み込んだファイルの開始時刻（「Duration: …, start: 0.023021, …」の start）
+  function parseStart(text) {
+    const m = text.match(/Duration:[^\n]*?start:\s*(-?[\d.]+)/);
+    return m ? Number(m[1]) : null;
+  }
+
+  // 長さのそろえ方を決める（アプリ版 plan_fit と同じ）。
+  // mp3 は 1152 サンプルずつのフレームでできている。先頭の無音と最後の詰め物の量を
+  // 「ギャップレス情報」として書いておけば対応ソフトはそれを除いて再生するが、
+  // DaVinci など読まないソフトはフレームの数をそのまま長さにする。
+  // 元の mp3 にこの情報が無い（読み込み時の開始が 0 秒）ときは、できあがりも情報を書かず、
+  // フレームの数を元と同じにする。avi の mp3 も同じ。
+  // このとき頭の 1105 サンプルと最後の 47 サンプルはエンコーダの無音に置きかわる
+  // （元の mp3 でもそこはエンコーダの無音なので、声は削れない）。
+  function planFit(ext, lead, length, inputStart) {
+    const frameAligned = ext === "avi" || (ext === "mp3" && !(inputStart > 0.0005));
+    if (frameAligned && length) {
+      const frames = Math.round(length / MP3_FRAME);
+      if (frames >= 2) {
+        return { length: MP3_DELAY + (frames - 1) * MP3_FRAME, lead: MP3_DELAY, noGaplessTag: ext === "mp3" };
+      }
+    }
+    return { length, lead, noGaplessTag: false };
+  }
+
   function preFilters(layout, rnnn, denoise, preGainDb, keyGainDb) {
     const f = [];
     // ブラウザ版の ffmpeg（5.1）は、3ch 以上（5.1ch など）のまま進むと、途中で
@@ -650,7 +677,7 @@
       progress(5, "音量を調べています");
       // astats で元の音声のサンプル数も数えておく（できあがりの長さを元とそろえるため）
       const raw = await probe(`astats=measure_perchannel=none:measure_overall=Number_of_samples,${loudnormProbe()}`, 5, 20);
-      const length = parseLength48k(raw.text);
+      const fit = planFit(e, lead, parseLength48k(raw.text), parseStart(raw.text));
       const rawI = finite(parseLoudnorm(raw.text), "input_i");
       const preGain = Math.min(Math.max(STAGING_LUFS - rawI, 0), MAX_PRE_GAIN_DB);
       const keyGain = STAGING_LUFS - rawI;
@@ -670,14 +697,14 @@
       const limiter = `alimiter=limit=${LIMITER_CEILING}:attack=1:release=50:level=disabled:latency=1`;
       // 長さを元とぴったり同じにする（足りない分を無音で埋め、余りを切る）。
       // atrim の duration は「最初のサンプルからの長さ」なので、音声の始まりが 0 秒でなくても正しく切れる。
-      const fit = length ? `,apad,atrim=duration=${(length / 48000).toFixed(6)}` : "";
+      const trimEnd = fit.length ? `,apad,atrim=duration=${(fit.length / 48000).toFixed(6)}` : "";
       // 器がエンコーダの無音を記録できない形式は、その分だけ頭を個数で切る（時刻はそのまま）
-      const trimLead = lead > 0 ? `,asetnsamples=n=${lead}:p=0,aselect='gte(n,1)'` : "";
+      const trimLead = fit.lead > 0 ? `,asetnsamples=n=${fit.lead}:p=0,aselect='gte(n,1)'` : "";
       const af = `${preFilters(layout, rnnn, denoise, preGain, keyGain)},volume=${(TARGET_I_DB - measuredI).toFixed(2)}dB,` +
         // aresample の後ろでもチャンネル構成を 1 つに決めておく（ブラウザ版の ffmpeg 5.1 は、
         // これが無いと wav・flac・aiff の書き出しで構成を決められずに止まる）
         `${denoise ? GAP_EXPANDER + "," : ""}aresample=192000,aformat=channel_layouts=${layout},${limiter},` +
-        `aresample=${SAMPLE_RATE},aformat=channel_layouts=${layout},${limiter}${fit}${trimLead}`;
+        `aresample=${SAMPLE_RATE},aformat=channel_layouts=${layout},${limiter}${trimEnd}${trimLead}`;
 
       const args = ["-hide_banner", "-nostats", "-y"];
       // mkv・webm は、音声が映像より少し前（マイナスの時刻）から始まることがある。
@@ -687,7 +714,10 @@
       args.push("-i", IN);
       if (kind === "video") args.push("-map", "0:v?", "-c:v", "copy");
       else args.push("-vn");
-      args.push("-map", "0:a:0", "-af", af, ...audioArgs, "-ar", SAMPLE_RATE, "-progress", "pipe:1", OUT);
+      args.push("-map", "0:a:0", "-af", af, ...audioArgs);
+      // 元の mp3 と同じく、ギャップレス情報（先頭と最後の無音の量）を書かない
+      if (fit.noGaplessTag) args.push("-write_xing", "0");
+      args.push("-ar", SAMPLE_RATE, "-progress", "pipe:1", OUT);
 
       const r = await runFF(ff, args, watch(45, 97, "音量を調整しています"));
       if (r.code !== 0) {
