@@ -312,6 +312,7 @@
   // =========================================================================
   // 音の設計値（アプリ版 src-tauri/src/pipeline.rs と同じ値・同じ順番）
   //
+  //  0. ノイズ除去  : arnndn（「ノイズを減らす」がオンのとき）。消されたぼそぼそ声は声の見張りで戻す
   //  1. 前段ゲイン  : 素材のラウドネスを測り、常に -20 LUFS までいったん揃える
   //  2. コンプ二段  : -38.5dB / 4:1 を速い設定と遅い設定で重ねる
   //  3. ラウドネス  : -14 LUFS（YouTube 標準）へ
@@ -331,6 +332,12 @@
   // 声のない所（話の合間）だけを最大 10 dB 下げる。「ノイズを減らす」がオンのときに使う。
   // 音量をそろえ終わった後に置くので、しきい値（-21 dBFS）を固定で決められる。
   const GAP_EXPANDER = "agate=threshold=0.0891:ratio=2:range=0.3162:attack=5:release=80:knee=2.828:detection=rms";
+  // 声の見張り（アプリ版 voice_guard と同じ）。arnndn が消した分のうち、声らしい所だけ戻す。
+  // 声らしい = 150〜700 Hz が 2 kHz より上より十分強く（ザーは平らなので差が出ない）、かつ一定以上の大きさ。
+  const RNNOISE_DELAY_SAMPLES = 480;   // arnndn の出力は 480 サンプル（10ms）遅れる
+  const VOICE_RATIO_THRESHOLD = 0.03162;
+  const VOICE_LEVEL_THRESHOLD = 0.003162;
+  const VOICE_KEY_CEILING = 0.00631;
 
   // --- 対応形式（アプリ版の FORMATS と同じ）--------------------------------
 
@@ -499,10 +506,30 @@
     return rnnn ? "arnndn=m=/std.rnnn" : "afftdn=nr=12:nf=-30:tn=1";
   }
 
-  function preFilters(rnnn, denoise, preGainDb) {
+  // keyGainDb は判定用の信号だけに掛ける音量（素材を -20 LUFS にそろえる量。上限・下限なし）
+  function voiceGuard(model, keyGainDb) {
+    return [
+      "aresample=48000,asplit=3[vg_in][vg_dry][vg_key]",
+      `[vg_in]${model},asplit=2[vg_wet][vg_wet2]`,
+      // 消された分 = 遅らせた元の音 − arnndn の出力
+      `[vg_dry]adelay=delays=${RNNOISE_DELAY_SAMPLES}S:all=1[vg_dly]`,
+      "[vg_wet2]volume=-1[vg_neg]",
+      "[vg_dly][vg_neg]amix=inputs=2:normalize=0[vg_res]",
+      `[vg_key]volume=${keyGainDb.toFixed(2)}dB,asplit=2[vg_ka][vg_kb]`,
+      "[vg_ka]highpass=f=150,lowpass=f=700,lowpass=f=700,asplit=2[vg_low][vg_low2]",
+      "[vg_kb]highpass=f=2000,highpass=f=2000,volume=40dB[vg_high]",
+      "[vg_low2][vg_high]sidechaincompress=threshold=0.001:ratio=20:attack=1:release=50:knee=1:detection=rms:makeup=1,volume=60dB[vg_ratio]",
+      `[vg_low][vg_ratio]sidechaingate=threshold=${VOICE_RATIO_THRESHOLD}:ratio=9000:range=0.0001:attack=20:release=50:knee=1:detection=rms,` +
+        `acompressor=threshold=${VOICE_KEY_CEILING}:ratio=20:attack=0.1:release=20:knee=1:detection=rms:makeup=1[vg_voice]`,
+      `[vg_res][vg_voice]sidechaingate=threshold=${VOICE_LEVEL_THRESHOLD}:ratio=9000:range=0:attack=2:release=60:knee=1:detection=rms[vg_back]`,
+      "[vg_wet][vg_back]amix=inputs=2:normalize=0:duration=first",
+    ].join(";");
+  }
+
+  function preFilters(rnnn, denoise, preGainDb, keyGainDb) {
     const f = [];
     f.push("highpass=f=80");
-    if (denoise) f.push(denoiseFilter(rnnn));
+    if (denoise) f.push(rnnn ? voiceGuard(denoiseFilter(rnnn), keyGainDb) : denoiseFilter(rnnn));
     f.push(`volume=${preGainDb.toFixed(2)}dB`);
     f.push("equalizer=f=3000:width_type=o:width=1.5:g=3");
     f.push(`acompressor=threshold=${COMP_THRESHOLD}:ratio=4:attack=0.7:release=700:knee=6:makeup=6:detection=rms:link=average`);
@@ -589,10 +616,11 @@
       const raw = await probe(loudnormProbe(), 5, 20);
       const rawI = finite(parseLoudnorm(raw.text), "input_i");
       const preGain = Math.min(Math.max(STAGING_LUFS - rawI, 0), MAX_PRE_GAIN_DB);
+      const keyGain = STAGING_LUFS - rawI;
 
       // 2パス目：コンプまで通した状態を測る
       progress(22, "音量を調べています");
-      const chain = await probe(`${preFilters(rnnn, denoise, preGain)},${loudnormProbe()}`, 22, 45);
+      const chain = await probe(`${preFilters(rnnn, denoise, preGain, keyGain)},${loudnormProbe()}`, 22, 45);
       const j = parseLoudnorm(chain.text);
       const m = {
         i: finite(j, "input_i"), tp: finite(j, "input_tp"), lra: finite(j, "input_lra"),
@@ -601,7 +629,7 @@
 
       // 3パス目：書き出し
       progress(45, "音量を調整しています");
-      const af = `${preFilters(rnnn, denoise, preGain)},loudnorm=I=${TARGET_I}:TP=${TARGET_TP}:LRA=${TARGET_LRA}` +
+      const af = `${preFilters(rnnn, denoise, preGain, keyGain)},loudnorm=I=${TARGET_I}:TP=${TARGET_TP}:LRA=${TARGET_LRA}` +
         `:measured_I=${m.i}:measured_TP=${m.tp}:measured_LRA=${m.lra}:measured_thresh=${m.thresh}` +
         `:offset=${m.offset}:linear=true,` +
         // ブラウザ版の ffmpeg（5.1）は、ここでチャンネル構成（モノラル／ステレオ）を
