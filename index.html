@@ -355,15 +355,18 @@
   const WAV     = ["-c:a", "pcm_s24le", "-rf64", "auto"];
   const AIFF    = ["-c:a", "pcm_s24be"];
 
+  // 3 つ目の数は、書き出しで先頭に足される無音（48kHz のサンプル数）のうち、器に記録されないもの。
+  // その分だけ音の頭を切っておくと、再生したときに元と同じ位置・同じ長さになる（アプリ版 Format::lead と同じ）。
+  // AAC は 1024、mp3 は 1105。mp4・mov・m4a・mp3 単体などは器に記録されるので 0。
   const FORMATS = {
     // 動画（映像は再エンコードせずそのまま通す）
-    mp4: ["video", AAC_MP4], mov: ["video", AAC_MP4], m4v: ["video", AAC_MP4],
-    mkv: ["video", AAC], avi: ["video", MP3], wmv: ["video", WMA],
-    mts: ["video", AAC], m2ts: ["video", AAC], webm: ["video", OPUS],
+    mp4: ["video", AAC_MP4, 0], mov: ["video", AAC_MP4, 0], m4v: ["video", AAC_MP4, 0],
+    mkv: ["video", AAC, 1024], avi: ["video", MP3, 1105], wmv: ["video", WMA, 0],
+    mts: ["video", AAC, 1024], m2ts: ["video", AAC, 1024], webm: ["video", OPUS, 0],
     // 音声
-    mp3: ["audio", MP3_FILE], m4a: ["audio", AAC_MP4], wav: ["audio", WAV],
-    aac: ["audio", AAC], flac: ["audio", FLAC], ogg: ["audio", VORBIS],
-    opus: ["audio", OPUS], wma: ["audio", WMA], aiff: ["audio", AIFF], aif: ["audio", AIFF],
+    mp3: ["audio", MP3_FILE, 0], m4a: ["audio", AAC_MP4, 0], wav: ["audio", WAV, 0],
+    aac: ["audio", AAC, 1024], flac: ["audio", FLAC, 0], ogg: ["audio", VORBIS, 0],
+    opus: ["audio", OPUS, 0], wma: ["audio", WMA, 0], aiff: ["audio", AIFF, 0], aif: ["audio", AIFF, 0],
   };
 
   const UNSUPPORTED =
@@ -512,7 +515,8 @@
   function voiceGuard(model, keyGainDb) {
     return [
       "aresample=48000,asplit=3[vg_in][vg_dry][vg_key]",
-      `[vg_in]${model},asplit=2[vg_wet][vg_wet2]`,
+      // 最後に無音を 480 サンプル足して、arnndn が最後のひとかけらまで出し切るようにする
+      `[vg_in]apad=pad_len=${RNNOISE_DELAY_SAMPLES},${model},asplit=2[vg_wet][vg_wet2]`,
       // 消された分 = 遅らせた元の音 − arnndn の出力
       `[vg_dry]adelay=delays=${RNNOISE_DELAY_SAMPLES}S:all=1[vg_dly]`,
       "[vg_wet2]volume=-1[vg_neg]",
@@ -524,7 +528,10 @@
       `[vg_low][vg_ratio]sidechaingate=threshold=${VOICE_RATIO_THRESHOLD}:ratio=9000:range=0.0001:attack=20:release=50:knee=1:detection=rms,` +
         `acompressor=threshold=${VOICE_KEY_CEILING}:ratio=20:attack=0.1:release=20:knee=1:detection=rms:makeup=1[vg_voice]`,
       `[vg_res][vg_voice]sidechaingate=threshold=${VOICE_LEVEL_THRESHOLD}:ratio=9000:range=0:attack=2:release=60:knee=1:detection=rms[vg_back]`,
-      "[vg_wet][vg_back]amix=inputs=2:normalize=0:duration=first",
+      // arnndn の遅れ（480 サンプル＝10ms）を取り除く。先頭の 480 サンプルを捨て、時刻を 480 サンプル分戻す。
+      // （時刻で切ると、動画で音声の始まりが 0 秒でない素材のときに切り損ねるので、個数で切る）
+      "[vg_wet][vg_back]amix=inputs=2:normalize=0:duration=first," +
+        `asetnsamples=n=${RNNOISE_DELAY_SAMPLES}:p=0,aselect='gte(n,1)',asetpts=PTS-${RNNOISE_DELAY_SAMPLES}/SR/TB`,
     ].join(";");
   }
 
@@ -532,6 +539,22 @@
   function layoutFor(text) {
     const line = text.split("\n").find((l) => /Stream #\d+:\d+.*Audio:/.test(l)) || "";
     return /,\s*(mono|1 channels)\s*,/.test(line) ? "mono" : "stereo";
+  }
+
+  // 1パス目の表示から、元の音声の長さ（48kHz に直したサンプル数）を読む（アプリ版 parse_length_48k と同じ）
+  function parseLength48k(text) {
+    const lines = text.split("\n");
+    let samples = null;
+    for (const l of lines) {
+      const m = l.match(/Number of samples:\s*(\d+)/);
+      if (m) samples = Number(m[1]);
+    }
+    const head = text.split("Output #0")[0];
+    const audio = head.split("\n").find((l) => l.includes("Audio:")) || "";
+    const r = audio.match(/,\s*(\d+) Hz/);
+    const rate = r ? Number(r[1]) : 0;
+    if (!samples || !rate) return null;
+    return Math.round((samples * 48000) / rate);
   }
 
   function preFilters(layout, rnnn, denoise, preGainDb, keyGainDb) {
@@ -588,7 +611,7 @@
     const stem = dot > 0 ? file.name.slice(0, dot) : file.name;
     const fmt = FORMATS[ext.toLowerCase()];
     if (!fmt) throw new Error(UNSUPPORTED);
-    const [kind, audioArgs] = fmt;
+    const [kind, audioArgs, lead] = fmt;
 
     progress(2, "準備しています");
     loadProgress = (r) => progress(2 + Math.round(r * 3), "はじめての準備をしています（約30MB・初回のみ）");
@@ -625,7 +648,9 @@
 
       // 1パス目：手つかずの音量を測り、前段ゲインを決める
       progress(5, "音量を調べています");
-      const raw = await probe(loudnormProbe(), 5, 20);
+      // astats で元の音声のサンプル数も数えておく（できあがりの長さを元とそろえるため）
+      const raw = await probe(`astats=measure_perchannel=none:measure_overall=Number_of_samples,${loudnormProbe()}`, 5, 20);
+      const length = parseLength48k(raw.text);
       const rawI = finite(parseLoudnorm(raw.text), "input_i");
       const preGain = Math.min(Math.max(STAGING_LUFS - rawI, 0), MAX_PRE_GAIN_DB);
       const keyGain = STAGING_LUFS - rawI;
@@ -641,14 +666,25 @@
       // 音量は一定の量で上げる（途中で上げ下げしない）。ピークを抑えるのは最後のリミッターだけ。
       // リミッターは 192kHz で動かしてサンプルの間の山まで抑え、48kHz に戻したときの
       // わずかなはみ出し（0.01dB ほど）を、同じ上限でもう一度止める。
-      const limiter = `alimiter=limit=${LIMITER_CEILING}:attack=1:release=50:level=disabled`;
+      // リミッターは先読みの分（1ms）だけ音を遅らせるので、latency=1 でその遅れを取り除く。
+      const limiter = `alimiter=limit=${LIMITER_CEILING}:attack=1:release=50:level=disabled:latency=1`;
+      // 長さを元とぴったり同じにする（足りない分を無音で埋め、余りを切る）。
+      // atrim の duration は「最初のサンプルからの長さ」なので、音声の始まりが 0 秒でなくても正しく切れる。
+      const fit = length ? `,apad,atrim=duration=${(length / 48000).toFixed(6)}` : "";
+      // 器がエンコーダの無音を記録できない形式は、その分だけ頭を個数で切る（時刻はそのまま）
+      const trimLead = lead > 0 ? `,asetnsamples=n=${lead}:p=0,aselect='gte(n,1)'` : "";
       const af = `${preFilters(layout, rnnn, denoise, preGain, keyGain)},volume=${(TARGET_I_DB - measuredI).toFixed(2)}dB,` +
         // aresample の後ろでもチャンネル構成を 1 つに決めておく（ブラウザ版の ffmpeg 5.1 は、
         // これが無いと wav・flac・aiff の書き出しで構成を決められずに止まる）
         `${denoise ? GAP_EXPANDER + "," : ""}aresample=192000,aformat=channel_layouts=${layout},${limiter},` +
-        `aresample=${SAMPLE_RATE},aformat=channel_layouts=${layout},${limiter}`;
+        `aresample=${SAMPLE_RATE},aformat=channel_layouts=${layout},${limiter}${fit}${trimLead}`;
 
-      const args = ["-hide_banner", "-nostats", "-y", "-i", IN];
+      const args = ["-hide_banner", "-nostats", "-y"];
+      // mkv・webm は、音声が映像より少し前（マイナスの時刻）から始まることがある。
+      // 時刻をそのまま引き継がないと、全体が後ろへずれて長さが変わって見える。
+      // （mts・m2ts は器が自分で時刻をずらすので、引き継ぐと逆にずれる）
+      if (e === "mkv" || e === "webm") args.push("-copyts");
+      args.push("-i", IN);
       if (kind === "video") args.push("-map", "0:v?", "-c:v", "copy");
       else args.push("-vn");
       args.push("-map", "0:a:0", "-af", af, ...audioArgs, "-ar", SAMPLE_RATE, "-progress", "pipe:1", OUT);
