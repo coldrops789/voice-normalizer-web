@@ -315,13 +315,15 @@
   //  0. ノイズ除去  : arnndn（「ノイズを減らす」がオンのとき）。消されたぼそぼそ声は声の見張りで戻す
   //  1. 前段ゲイン  : 素材のラウドネスを測り、常に -20 LUFS までいったん揃える
   //  2. コンプ二段  : -38.5dB / 4:1 を速い設定と遅い設定で重ねる
-  //  3. ラウドネス  : -14 LUFS（YouTube 標準）へ
+  //  3. ラウドネス  : -14 LUFS（YouTube 標準）へ。測った音量との差を、最初から最後まで同じ量で足す
+  //                   （途中で上げ下げする loudnorm の書き出しは、内蔵のピーク制御が声を一時的に下げるので使わない）
   //  4. 合間を下げる: 声のない所だけを最大 10 dB 下げる（「ノイズを減らす」がオンのとき）
-  //  5. リミッター  : -5 dB を絶対に超えさせない
+  //  5. リミッター  : -5 dB を絶対に超えさせない。ピークを抑えるのはここだけ（192kHz で処理）
   //  ゲートは使わない（小さい声が消えるため）
   // =========================================================================
 
   const TARGET_I = "-14";
+  const TARGET_I_DB = -14.0;
   const TARGET_TP = "-5";
   const TARGET_LRA = "7";
   const STAGING_LUFS = -20.0;
@@ -526,8 +528,18 @@
     ].join(";");
   }
 
-  function preFilters(rnnn, denoise, preGainDb, keyGainDb) {
+  // 入力のチャンネル構成（1パス目の表示から読む）。モノラルはモノラルのまま、それ以外はステレオ。
+  function layoutFor(text) {
+    const line = text.split("\n").find((l) => /Stream #\d+:\d+.*Audio:/.test(l)) || "";
+    return /,\s*(mono|1 channels)\s*,/.test(line) ? "mono" : "stereo";
+  }
+
+  function preFilters(layout, rnnn, denoise, preGainDb, keyGainDb) {
     const f = [];
+    // ブラウザ版の ffmpeg（5.1）は、3ch 以上（5.1ch など）のまま進むと、途中で
+    // チャンネル構成を決められずに止まる。最初に 1 つの構成（モノラルかステレオ）に決めておく。
+    // 「mono|stereo」のように候補を 2 つ渡すと、それでも決められずに止まる。
+    f.push(`aformat=channel_layouts=${layout}`);
     f.push("highpass=f=80");
     if (denoise) f.push(rnnn ? voiceGuard(denoiseFilter(rnnn), keyGainDb) : denoiseFilter(rnnn));
     f.push(`volume=${preGainDb.toFixed(2)}dB`);
@@ -617,26 +629,24 @@
       const rawI = finite(parseLoudnorm(raw.text), "input_i");
       const preGain = Math.min(Math.max(STAGING_LUFS - rawI, 0), MAX_PRE_GAIN_DB);
       const keyGain = STAGING_LUFS - rawI;
+      const layout = layoutFor(raw.text);
 
       // 2パス目：コンプまで通した状態を測る
       progress(22, "音量を調べています");
-      const chain = await probe(`${preFilters(rnnn, denoise, preGain, keyGain)},${loudnormProbe()}`, 22, 45);
-      const j = parseLoudnorm(chain.text);
-      const m = {
-        i: finite(j, "input_i"), tp: finite(j, "input_tp"), lra: finite(j, "input_lra"),
-        thresh: finite(j, "input_thresh"), offset: finite(j, "target_offset"),
-      };
+      const chain = await probe(`${preFilters(layout, rnnn, denoise, preGain, keyGain)},${loudnormProbe()}`, 22, 45);
+      const measuredI = finite(parseLoudnorm(chain.text), "input_i");
 
       // 3パス目：書き出し
       progress(45, "音量を調整しています");
-      const af = `${preFilters(rnnn, denoise, preGain, keyGain)},loudnorm=I=${TARGET_I}:TP=${TARGET_TP}:LRA=${TARGET_LRA}` +
-        `:measured_I=${m.i}:measured_TP=${m.tp}:measured_LRA=${m.lra}:measured_thresh=${m.thresh}` +
-        `:offset=${m.offset}:linear=true,` +
-        // ブラウザ版の ffmpeg（5.1）は、ここでチャンネル構成（モノラル／ステレオ）を
-        // 決めておかないと書き出しの直前で止まる。リミッターより前なので、
-        // 上限 -5dB は必ず最後に効く。
-        `aformat=channel_layouts=mono|stereo,${denoise ? GAP_EXPANDER + "," : ""}aresample=${SAMPLE_RATE},` +
-        `alimiter=limit=${LIMITER_CEILING}:attack=1:release=50:level=disabled`;
+      // 音量は一定の量で上げる（途中で上げ下げしない）。ピークを抑えるのは最後のリミッターだけ。
+      // リミッターは 192kHz で動かしてサンプルの間の山まで抑え、48kHz に戻したときの
+      // わずかなはみ出し（0.01dB ほど）を、同じ上限でもう一度止める。
+      const limiter = `alimiter=limit=${LIMITER_CEILING}:attack=1:release=50:level=disabled`;
+      const af = `${preFilters(layout, rnnn, denoise, preGain, keyGain)},volume=${(TARGET_I_DB - measuredI).toFixed(2)}dB,` +
+        // aresample の後ろでもチャンネル構成を 1 つに決めておく（ブラウザ版の ffmpeg 5.1 は、
+        // これが無いと wav・flac・aiff の書き出しで構成を決められずに止まる）
+        `${denoise ? GAP_EXPANDER + "," : ""}aresample=192000,aformat=channel_layouts=${layout},${limiter},` +
+        `aresample=${SAMPLE_RATE},aformat=channel_layouts=${layout},${limiter}`;
 
       const args = ["-hide_banner", "-nostats", "-y", "-i", IN];
       if (kind === "video") args.push("-map", "0:v?", "-c:v", "copy");
